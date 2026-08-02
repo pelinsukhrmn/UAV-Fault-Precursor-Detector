@@ -16,7 +16,11 @@ N_FLIGHTS = 120
 N_TRAIN_FLIGHTS = 96
 PREDICTION_HORIZON = 10  # steps past the window's end that the forecaster predicts
 
-REAL_FINETUNE_LOGS = ["data/real_flight.ulg", "data/real_flight_2.ulg"]
+REAL_FINETUNE_LOGS = [
+    "data/real_flight.ulg", "data/real_flight_2.ulg",
+    "data/real_flight_6_takeoff_land.ulg", "data/real_flight_7_takeoff_land.ulg",
+    "data/real_flight_8_hover_rtl.ulg", "data/real_flight_9_hover_land.ulg",
+]
 REAL_HOLDOUT_FRACTION = 0.3  # kept out of fine-tuning entirely, for a leakage-free real accuracy check
 REGRESSION_TOLERANCE = 0.03  # max acceptable drop in synthetic test accuracy for the fine-tuned model to "win"
 FINETUNE_LR = 1e-4
@@ -233,9 +237,9 @@ best_name = max(results, key=lambda name: results[name]["accuracy"])
 best_model = trained_models[best_name]
 
 print(f"\nSaving best model ({best_name}) for reuse on real flight logs...")
-best_model.save("flight_mode_model.keras")
-joblib.dump(scaler, "flight_mode_scaler.joblib")
-joblib.dump({"classes": classes, "features": ALL_FEATURES, "window_size": WINDOW_SIZE}, "flight_mode_meta.joblib")
+best_model.save("models/flight_mode_model.keras")
+joblib.dump(scaler, "models/flight_mode_scaler.joblib")
+joblib.dump({"classes": classes, "features": ALL_FEATURES, "window_size": WINDOW_SIZE}, "models/flight_mode_meta.joblib")
 
 print(f"\n=== Next-mode forecaster ({best_name} architecture, {PREDICTION_HORIZON} steps ahead) ===")
 X_train_next, y_train_next_labels = build_windows(train_df, WINDOW_SIZE, ALL_FEATURES, horizon=PREDICTION_HORIZON)
@@ -271,11 +275,11 @@ print(confusion_matrix(y_test_next_named, next_predictions_named, labels=classes
 print("Classification Report:")
 print(classification_report(y_test_next_named, next_predictions_named, labels=classes))
 
-next_model.save("flight_mode_next_model.keras")
-joblib.dump(next_scaler, "flight_mode_next_scaler.joblib")
+next_model.save("models/flight_mode_next_model.keras")
+joblib.dump(next_scaler, "models/flight_mode_next_scaler.joblib")
 joblib.dump(
     {"classes": classes, "features": ALL_FEATURES, "window_size": WINDOW_SIZE, "horizon": PREDICTION_HORIZON},
-    "flight_mode_next_meta.joblib",
+    "models/flight_mode_next_meta.joblib",
 )
 
 print("\n=== Fine-tuning on real flight data ===")
@@ -316,9 +320,15 @@ else:
     # examples (ascend/cruise/descend/transition/anomaly) aren't forgotten
     # while the model adapts to the real hover/takeoff/land/rtl examples.
     replay_size = min(len(X_train_scaled), 3 * len(X_real_train))
-    _, X_replay, _, y_replay = train_test_split(
-        X_train_scaled, y_train, test_size=replay_size, stratify=y_train, random_state=42,
-    )
+    if replay_size >= len(X_train_scaled):
+        # Real dataset is large enough that the 3x cap doesn't bind - use the whole
+        # synthetic training set as-is rather than asking train_test_split for a
+        # "subsample" the size of the entire array (test_size must be < n_samples).
+        X_replay, y_replay = X_train_scaled, y_train
+    else:
+        _, X_replay, _, y_replay = train_test_split(
+            X_train_scaled, y_train, test_size=replay_size, stratify=y_train, random_state=42,
+        )
     X_finetune = np.concatenate([X_replay, X_real_train_scaled])
     y_finetune = np.concatenate([y_replay, y_real_train])
 
@@ -344,7 +354,7 @@ else:
     if post_finetune_real_acc >= pre_finetune_real_acc and synthetic_regression <= REGRESSION_TOLERANCE:
         print("\nFine-tuned model is at least as good on real data and didn't regress synthetic "
               "accuracy beyond tolerance - replacing flight_mode_model.keras with it.")
-        best_model.save("flight_mode_model.keras")
+        best_model.save("models/flight_mode_model.keras")
     else:
         print("\nFine-tuned model did not clear the acceptance bar (real accuracy dropped, or "
               "synthetic accuracy regressed too much) - keeping the synthetic-only model as production.")

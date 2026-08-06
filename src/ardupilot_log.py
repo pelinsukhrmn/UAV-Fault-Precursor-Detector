@@ -8,6 +8,17 @@ from pymavlink import mavutil
 
 EV_ARMED_ID = 10
 
+# Subsystem IDs from ArduPilot's LogErrorSubsystem enum (libraries/AP_Logger/AP_Logger.h,
+# checked against ArduPilot/ardupilot@master 2026-08-06 - not yet cross-checked against
+# an actual logged ERR message, only against the enum definition):
+#   25 THRUST_LOSS_CHECK - ArduCopter's own motor/propulsion-failure detector, exact match.
+#   11 GPS - direct name match.
+#   17 FAILSAFE_EKFINAV - EKF/inertial-nav failsafe, which fires mainly on GPS/position-
+#      estimate loss on Copter but is broader than GPS specifically (e.g. compass variance
+#      can also trigger it) - an approximation, not a guaranteed 1:1 semantic match.
+#   18 BARO - maps to sensor_freeze specifically because sitl_generate_fault_logs.py's
+#      sensor_freeze fault is implemented as SIM_BARO_FREEZE, so a real BARO subsystem
+#      error is exactly what that injected fault should produce.
 ERR_SUBSYS_TO_FAULT = {
     25: "motor_out",
     11: "gps_glitch",

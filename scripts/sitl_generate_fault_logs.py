@@ -68,13 +68,51 @@ def arm_with_retry(conn, timeout=45, resend_interval=3):
     return False
 
 
-def wait_for_ekf_position_ok(conn, timeout=30):
+EKF_FLAG_NAMES = (
+    (mavutil.mavlink.EKF_ATTITUDE, "attitude"),
+    (mavutil.mavlink.EKF_VELOCITY_HORIZ, "vel_horiz"),
+    (mavutil.mavlink.EKF_VELOCITY_VERT, "vel_vert"),
+    (mavutil.mavlink.EKF_POS_HORIZ_REL, "pos_horiz_rel"),
+    (mavutil.mavlink.EKF_POS_HORIZ_ABS, "pos_horiz_abs"),
+    (mavutil.mavlink.EKF_POS_VERT_ABS, "pos_vert_abs"),
+    (mavutil.mavlink.EKF_POS_VERT_AGL, "pos_vert_agl"),
+    (mavutil.mavlink.EKF_CONST_POS_MODE, "CONST_POS_MODE(no usable GPS)"),
+)
+
+
+def describe_ekf_flags(flags):
+    if flags is None:
+        return "no EKF_STATUS_REPORT received yet"
+    names = [name for bit, name in EKF_FLAG_NAMES if flags & bit]
+    return ",".join(names) if names else "none"
+
+
+def wait_for_ekf_position_ok(conn, timeout=180, log_interval=10):
+    # A fixed 90s timeout was found (see README Future work) to reject fresh SITL
+    # boots that hadn't converged yet, and the caller used to attempt takeoff anyway
+    # on timeout - wasting the takeoff retry budget on a command guaranteed to be
+    # rejected. This version waits longer and logs *why* it's still waiting, so a
+    # real run's actual convergence time gets captured instead of guessed at.
     required = mavutil.mavlink.EKF_POS_HORIZ_ABS | mavutil.mavlink.EKF_POS_VERT_ABS
-    deadline = time.time() + timeout
+    start = time.time()
+    deadline = start + timeout
+    last_log = 0.0
+    last_flags = None
+    last_gps_fix, last_gps_sats = None, None
     while time.time() < deadline:
-        msg = conn.recv_match(type="EKF_STATUS_REPORT", blocking=True, timeout=1)
-        if msg is not None and (msg.flags & required) == required:
-            return True
+        msg = conn.recv_match(type=["EKF_STATUS_REPORT", "GPS_RAW_INT"], blocking=True, timeout=1)
+        if msg is not None and msg.get_type() == "EKF_STATUS_REPORT":
+            last_flags = msg.flags
+            if (msg.flags & required) == required:
+                print(f"  EKF position ok after {time.time() - start:.1f}s (flags: {describe_ekf_flags(msg.flags)})")
+                return True
+        elif msg is not None and msg.get_type() == "GPS_RAW_INT":
+            last_gps_fix, last_gps_sats = msg.fix_type, msg.satellites_visible
+        if time.time() - last_log >= log_interval:
+            last_log = time.time()
+            gps_note = f", gps fix_type={last_gps_fix} sats={last_gps_sats}" if last_gps_fix is not None else ""
+            print(f"  ...waiting for EKF position ({time.time() - start:.0f}s elapsed): {describe_ekf_flags(last_flags)}{gps_note}")
+    print(f"  EKF position never reported ok within {timeout}s (last flags: {describe_ekf_flags(last_flags)})")
     return False
 
 
@@ -117,12 +155,28 @@ def takeoff_with_retry(conn, altitude, timeout=20, resend_interval=3):
     return False
 
 
+def disarm(conn):
+    conn.mav.command_long_send(
+        conn.target_system, conn.target_component,
+        mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 0, 0, 0, 0, 0, 0,
+    )
+
+
 def arm_and_takeoff(conn, altitude, climb_wait_s):
+    # Each precondition used to log a WARNING and "attempt takeoff anyway" on
+    # failure. That produced garbage logs (vehicle never left the ground) and, for
+    # EKF specifically, burned takeoff_with_retry's whole budget on a command that
+    # was guaranteed to be rejected without the EKF preconditions it needs. Abort
+    # the flight instead - a skipped flight is recoverable (retry the batch), a
+    # silently-invalid log is not.
     wait_mode(conn, "GUIDED")
     if not arm_with_retry(conn):
-        print("  WARNING: never confirmed armed - proceeding anyway, flight will likely be invalid")
+        print("  never confirmed armed - aborting this flight")
+        return False
     if not wait_for_ekf_position_ok(conn):
-        print("  WARNING: EKF position never reported ok - attempting takeoff anyway")
+        print("  EKF position never confirmed ok - aborting this flight")
+        disarm(conn)
+        return False
     if not wait_for_home_position(conn):
         print("  WARNING: home position never confirmed - attempting takeoff anyway")
 
@@ -135,13 +189,16 @@ def arm_and_takeoff(conn, altitude, climb_wait_s):
             arm_with_retry(conn, timeout=10)
 
     if not takeoff_with_retry(conn, altitude):
-        print("  WARNING: takeoff command never ACKed as accepted - proceeding anyway")
+        print("  takeoff command never ACKed as accepted - aborting this flight")
+        disarm(conn)
+        return False
 
     climb_deadline = time.time() + climb_wait_s
     while time.time() < climb_deadline:
         msg = conn.recv_match(type="HEARTBEAT", blocking=True, timeout=1)
         if msg is not None and not bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED):
             print("  WARNING: disarmed during climb wait")
+    return True
 
 
 def inject_fault(conn, fault_type, hold_s):
@@ -164,7 +221,9 @@ def generate_one_flight(conn, fault_type, out_dir, log_dir, index,
     start_mtime = time.time()
     flight_start_wall = time.time()
 
-    arm_and_takeoff(conn, altitude, climb_wait_s)
+    if not arm_and_takeoff(conn, altitude, climb_wait_s):
+        print(f"  flight {index} never got airborne - skipping (no log written)")
+        return
     time.sleep(background_s)
 
     fault_start_s = time.time() - flight_start_wall
@@ -201,7 +260,9 @@ def main():
 
     conn = mavutil.mavlink_connection(args.connection)
     conn.wait_heartbeat()
+    conn.mav.request_data_stream_send(conn.target_system, conn.target_component, mavutil.mavlink.MAV_DATA_STREAM_ALL, 10, 1)
     threading.Thread(target=heartbeat_loop, args=(conn,), daemon=True).start()
+    set_param(conn, "DISARM_DELAY", 0)
 
     for i in range(args.count):
         index = args.start_index + i

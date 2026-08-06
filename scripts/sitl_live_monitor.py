@@ -16,7 +16,7 @@ from live_inference import LiveWindowBuffer, score_window
 from inference_common import load_artifacts
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sitl_generate_fault_logs import FAULT_PARAMS, FAULT_CLEAR, set_param
+from sitl_generate_fault_logs import FAULT_PARAMS, FAULT_CLEAR, set_param, describe_ekf_flags, disarm
 
 STATE_LOCK = threading.Lock()
 STATE = {
@@ -29,6 +29,7 @@ STATE = {
     "custom_mode": None, "armed": False,
     "last_statustext": None, "last_arm_ack": None, "last_takeoff_ack": None,
     "relative_alt_m": None, "ekf_flags": 0, "landed_state": None, "home_set": False,
+    "gps_fix_type": None, "gps_satellites": None,
 }
 EKF_POS_HORIZ_ABS = mavutil.mavlink.EKF_POS_HORIZ_ABS
 EKF_POS_VERT_ABS = mavutil.mavlink.EKF_POS_VERT_ABS
@@ -89,6 +90,12 @@ def reader_loop(conn, meta, window_queue, min_interval_s=1.0):
         if msg_type == "EKF_STATUS_REPORT":
             with STATE_LOCK:
                 STATE["ekf_flags"] = msg.flags
+            continue
+
+        if msg_type == "GPS_RAW_INT":
+            with STATE_LOCK:
+                STATE["gps_fix_type"] = msg.fix_type
+                STATE["gps_satellites"] = msg.satellites_visible
             continue
 
         if msg_type == "EXTENDED_SYS_STATE":
@@ -195,15 +202,30 @@ def wait_for_armed(conn, armed, timeout=45, resend_interval=3):
     return False
 
 
-def wait_for_ekf_position_ok(conn, timeout=30):
+def wait_for_ekf_position_ok(conn, timeout=180, log_interval=10):
+    # Was a fixed 30s timeout that gave up and let flight_loop attempt takeoff
+    # anyway - shorter than even the generator script's already-too-short 90s, and
+    # with no visibility into why it wasn't converging. Longer + logged, same as
+    # sitl_generate_fault_logs.py, so a real run's actual convergence time gets
+    # captured (see README Future work).
     required = EKF_POS_HORIZ_ABS | EKF_POS_VERT_ABS
-    deadline = time.time() + timeout
+    start = time.time()
+    deadline = start + timeout
+    last_log = 0.0
     while time.time() < deadline:
         with STATE_LOCK:
             flags = STATE["ekf_flags"]
+            gps_fix = STATE["gps_fix_type"]
+            gps_sats = STATE["gps_satellites"]
         if flags & required == required:
+            print(f"  EKF position ok after {time.time() - start:.1f}s (flags: {describe_ekf_flags(flags)})", flush=True)
             return True
+        if time.time() - last_log >= log_interval:
+            last_log = time.time()
+            gps_note = f", gps fix_type={gps_fix} sats={gps_sats}" if gps_fix is not None else ""
+            print(f"  ...waiting for EKF position ({time.time() - start:.0f}s elapsed): {describe_ekf_flags(flags)}{gps_note}", flush=True)
         time.sleep(0.2)
+    print(f"  EKF position never reported ok within {timeout}s", flush=True)
     return False
 
 
@@ -259,12 +281,20 @@ def flight_loop(conn, fault_sequence, background_s, hold_s, recover_s, altitude,
     global FLIGHT_START_WALL
     FLIGHT_START_WALL = time.time()
 
+    # Each precondition used to log a WARNING and "proceed anyway" on failure,
+    # which for EKF specifically meant attempting takeoff on a vehicle that could
+    # never accept it, then running the whole fault-injection sequence grounded.
+    # Abort instead - see sitl_generate_fault_logs.py's arm_and_takeoff for the
+    # same fix applied there first.
     wait_for_mode(conn, "GUIDED")
     if not wait_for_armed(conn, True):
-        print("WARNING: never confirmed armed - proceeding anyway, flight will likely be invalid", flush=True)
+        print("ABORT: never confirmed armed", flush=True)
+        return False
 
     if not wait_for_ekf_position_ok(conn):
-        print("WARNING: EKF position never reported ok - attempting takeoff anyway", flush=True)
+        print("ABORT: EKF position never reported ok", flush=True)
+        disarm(conn)
+        return False
 
     if not wait_for_home_position(conn):
         print("WARNING: home position never confirmed - attempting takeoff anyway", flush=True)
@@ -280,7 +310,9 @@ def flight_loop(conn, fault_sequence, background_s, hold_s, recover_s, altitude,
         time.sleep(0.5)
 
     if not send_takeoff_with_retry(conn, altitude):
-        print("WARNING: takeoff command never ACKed as accepted - proceeding anyway", flush=True)
+        print("ABORT: takeoff command never ACKed as accepted", flush=True)
+        disarm(conn)
+        return False
 
     climb_deadline = time.time() + climb_wait_s
     while time.time() < climb_deadline:
@@ -303,6 +335,7 @@ def flight_loop(conn, fault_sequence, background_s, hold_s, recover_s, altitude,
         time.sleep(recover_s)
 
     wait_for_mode(conn, "RTL")
+    return True
 
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Fault precursor monitor</title>
@@ -366,6 +399,7 @@ def main():
 
     conn = mavutil.mavlink_connection(args.connection)
     conn.wait_heartbeat()
+    conn.mav.param_set_send(conn.target_system, conn.target_component, b"DISARM_DELAY", 0.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
     conn.mav.request_data_stream_send(conn.target_system, conn.target_component, mavutil.mavlink.MAV_DATA_STREAM_ALL, 10, 1)
     conn.mav.command_long_send(
         conn.target_system, conn.target_component,
@@ -390,9 +424,12 @@ def main():
     server_thread.start()
     print(f"Dashboard: http://localhost:{args.port}", flush=True)
 
-    flight_loop(conn, args.faults, args.background_s, args.hold_s, args.recover_s, args.altitude, args.climb_wait_s)
+    completed = flight_loop(conn, args.faults, args.background_s, args.hold_s, args.recover_s, args.altitude, args.climb_wait_s)
 
-    print("Flight sequence complete - dashboard stays up, Ctrl+C to stop.", flush=True)
+    if completed:
+        print("Flight sequence complete - dashboard stays up, Ctrl+C to stop.", flush=True)
+    else:
+        print("Flight aborted before completion (see ABORT line above) - dashboard stays up, Ctrl+C to stop.", flush=True)
     while True:
         time.sleep(3600)
 

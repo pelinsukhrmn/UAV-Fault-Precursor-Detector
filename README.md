@@ -146,7 +146,7 @@ A dependency-free C++ port of the inference path, unchanged in substance by eith
 - `benchmark.cpp` - isolated latency measurement, needs no real log. Freshly measured on this dev machine: **~313 microseconds for both models combined, ~156 microseconds per single-model inference** - comfortably inside a 100Hz (10ms) control-loop budget. Not directly comparable to the project's pre-pivot ~460us figure; that was a different model (9 classes) on different hardware.
 - `export_replay_csv.py` + `main_replay.cpp` - the C++ equivalent of `live_inference.py --mode replay`.
 
-`weights_current_fault.h`/`weights_next_fault.h` are generated output that can drift from the actual `.keras` models if someone retrains and forgets to re-export. The `cpp-parity` job in `.github/workflows/tests.yml` catches this on every push by regenerating the headers and failing the build if they don't match, then rebuilding and rerunning the parity check against the live models - that job will fail until a real log exists for `verify_parity.py` to run against.
+`weights_current_fault.h`/`weights_next_fault.h` are generated output that can drift from the actual `.keras` models if someone retrains and forgets to re-export. The `cpp-parity` job in `.github/workflows/tests.yml` catches this on every push by regenerating the headers and failing the build if they don't match, then rebuilding and rerunning the parity check against the live models. `verify_parity.py` uses `data/sitl_motor_out_1.bin` if it exists and synthetic flights otherwise (as in CI). The synthetic run checks that C++ and Keras agree, not that the model is accurate on real flights.
 
 Build and run (MinGW/GCC, no other dependencies):
 
